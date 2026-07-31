@@ -1,0 +1,33 @@
+services:
+  audio-player:
+    build:
+      context: ./exotel-audio-player
+      dockerfile: Dockerfile
+    ports:
+      - "1902:1902"
+    volumes:
+      - recordings_cache:/app/downloads
+      - ./exotel-audio-player/.streamlit:/app/.streamlit:ro
+    environment:
+      - RECORDING_CACHE_DIR=/app/downloads
+    restart: unless-stopped
+    depends_on:
+      - insyt-api
+
+  insyt-api:
+    build:
+      context: .
+      dockerfile: insyt-intelligence/Dockerfile
+    ports:
+      - "5105:5105"
+    volumes:
+      - recordings_cache:/app/downloads
+    env_file:
+      - ./exotel-audio-player/.env
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Production
+      - EXOTEL_PYTHON_SCRIPT=/app/scripts/download_exotel_recordings.py
+    restart: unless-stopped
+
+volumes:
+  recordings_cache:

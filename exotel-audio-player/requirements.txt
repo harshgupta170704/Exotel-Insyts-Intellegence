@@ -1,0 +1,7 @@
+streamlit
+boto3
+pandas
+requests
+altair
+psycopg2-binary
+toml

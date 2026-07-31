@@ -1,0 +1,33 @@
+name: backup_audio
+services:
+  audio-player:
+    build: .
+    container_name: exotel_audio_backup
+    ports:
+      - "1905:1905"
+    volumes:
+      - C:\Users\harsh\Downloads\Harsh-exotel:/app/downloads
+      - ./.streamlit:/app/.streamlit:ro
+    environment:
+      - RECORDING_CACHE_DIR=/app/downloads
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_started
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: exotel_user
+      POSTGRES_PASSWORD: exotel_password
+      POSTGRES_DB: exotel_db
+    container_name: exotel_postgres_backup
+    ports:
+      - "5435:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  db_data:
+  recordings_cache:
