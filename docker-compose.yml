@@ -2,7 +2,6 @@ services:
   insyt-unified-app:
     build: .
     image: insyt-unified:latest
-    env_file: .env
     ports:
       - "1902:1902"
       - "1903:1903"
