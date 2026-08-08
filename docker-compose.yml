@@ -1,0 +1,10 @@
+services:
+  insyt-unified-app:
+    build: .
+    image: insyt-unified:latest
+    ports:
+      - "1902:1902"
+      - "1903:1903"
+    volumes:
+      - ./cache:/app/downloads
+    restart: unless-stopped
