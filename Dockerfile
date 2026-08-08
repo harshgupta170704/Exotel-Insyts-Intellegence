@@ -42,7 +42,7 @@ ENV RECORDING_CACHE_DIR=/app/downloads
 
 # Expose ports:
 # 1902: Streamlit Unified UI
-# 1903: Nginx Gateway (routes to 5105 & 5106)
+# 1903: Nginx Gateway (routes to 5106)
 EXPOSE 1902 1903
 
 ENTRYPOINT ["/bin/bash", "/app/start.sh"]
