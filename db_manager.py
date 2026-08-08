@@ -27,6 +27,24 @@ def get_db_connection():
                 dbname = db_config.get("dbname", dbname)
         except Exception:
             pass
+    
+    # Fallback: manually read secrets.toml if st wasn't available or didn't have secrets
+    if not st or "postgres" not in getattr(st, "secrets", {}):
+        secrets_path = os.path.join(os.path.dirname(__file__), "callerdesk-audio-player", ".streamlit", "secrets.toml")
+        if os.path.exists(secrets_path):
+            try:
+                import toml
+                with open(secrets_path, "r") as f:
+                    secrets = toml.load(f)
+                if "postgres" in secrets:
+                    db_config = secrets["postgres"]
+                    host = db_config.get("host", host)
+                    port = db_config.get("port", port)
+                    user = db_config.get("user", user)
+                    password = db_config.get("password", password)
+                    dbname = db_config.get("dbname", dbname)
+            except Exception:
+                pass
 
     conn = psycopg2.connect(
         host=host,

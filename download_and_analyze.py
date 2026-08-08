@@ -4,23 +4,30 @@ import requests
 import io
 from datetime import datetime
 import boto3
-from dotenv import load_dotenv
+import toml
 from db_manager import upsert_analytics_to_postgres, init_db, check_call_exists
 import time
 
-load_dotenv()
+# Parse secrets.toml instead of .env
+secrets_path = os.path.join(os.path.dirname(__file__), "callerdesk-audio-player", ".streamlit", "secrets.toml")
+secrets = {}
+if os.path.exists(secrets_path):
+    with open(secrets_path, "r") as f:
+        secrets = toml.load(f)
 
-ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
-S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME", "bsc-file-automation")
-S3_PREFIX = os.getenv("S3_PREFIX", "CallerDesk/")
+ELEVENLABS_API_KEY = secrets.get("elevenlabs_api_key", os.getenv("ELEVENLABS_API_KEY"))
+DEEPSEEK_API_KEY = secrets.get("deepseek_api_key", os.getenv("DEEPSEEK_API_KEY"))
+
+aws_secrets = secrets.get("aws", {})
+S3_BUCKET_NAME = aws_secrets.get("bucket_name", os.getenv("S3_BUCKET_NAME", "bsc-file-automation"))
+S3_PREFIX = aws_secrets.get("prefix", os.getenv("S3_PREFIX", "CallerDesk/"))
 
 def get_s3_client():
     return boto3.client(
         's3',
-        aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-        aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-        region_name=os.getenv("AWS_REGION", "ap-south-1")
+        aws_access_key_id=aws_secrets.get("access_key_id", os.getenv("AWS_ACCESS_KEY_ID")),
+        aws_secret_access_key=aws_secrets.get("secret_access_key", os.getenv("AWS_SECRET_ACCESS_KEY")),
+        region_name=aws_secrets.get("region", os.getenv("AWS_REGION", "ap-south-1"))
     )
 
 def map_to_exotel(raw_cat, raw_subcat):
