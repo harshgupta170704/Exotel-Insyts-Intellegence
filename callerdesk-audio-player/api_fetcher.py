@@ -269,6 +269,17 @@ def generate_intelligence_for_date(date_str, year, month, progress_placeholder):
     total = len(calls_with_audio)
     analytics_list = []
 
+    # Pre-fetch S3 Analytics JSON
+    s3_analytics_key = build_s3_analytics_key(date_str, year, month)
+    s3_analytics = {}
+    try:
+        obj = s3.get_object(Bucket=bucket_name, Key=s3_analytics_key)
+        s3_analytics_list = json.loads(obj['Body'].read().decode('utf-8'))
+        for record in s3_analytics_list:
+            s3_analytics[record['call_id']] = record
+    except Exception:
+        pass
+
     # Step 2: Download, Transcribe, Analyze each call
     for i, call in enumerate(calls_with_audio, 1):
         call_id = call.get("Id", f"unknown_{i}")
@@ -277,15 +288,15 @@ def generate_intelligence_for_date(date_str, year, month, progress_placeholder):
         filename = f"{call_id}{ext}"
         file_path = os.path.join(batch_folder, filename)
         transcript_path = os.path.join(batch_folder, f"{filename}_transcript.txt")
+        s3_transcript_key = f"{base_prefix}transcripts/year={year}/month={month}/{call_id}_transcript.txt"
 
         progress_placeholder.progress(i / total, text=f"Processing {i}/{total}: {call_id}...")
 
-        # Download audio if not cached
+        # 1. AUDIO DOWNLOAD (Only if missing locally)
         if not os.path.exists(file_path) or os.path.getsize(file_path) < 1000:
-            if not download_audio(recording_url, file_path):
-                continue
+            download_audio(recording_url, file_path)
 
-        # Load or generate transcript
+        # 2. TRANSCRIPT FETCH / GENERATE
         transcript = None
         if os.path.exists(transcript_path):
             with open(transcript_path, "r", encoding="utf-8") as f:
@@ -294,24 +305,49 @@ def generate_intelligence_for_date(date_str, year, month, progress_placeholder):
                 transcript = None
 
         if not transcript:
+            # Check S3 for Transcript
+            try:
+                obj = s3.get_object(Bucket=bucket_name, Key=s3_transcript_key)
+                transcript = obj['Body'].read().decode('utf-8')
+                with open(transcript_path, "w", encoding="utf-8") as f:
+                    f.write(transcript)
+            except Exception:
+                pass
+
+        if not transcript:
+            # Fallback to ElevenLabs
             transcript = transcribe_audio(file_path)
             if transcript:
                 with open(transcript_path, "w", encoding="utf-8") as f:
                     f.write(transcript)
+                # Upload to S3 immediately
+                if transcript != "API credits over":
+                    try:
+                        s3.put_object(Bucket=bucket_name, Key=s3_transcript_key, Body=transcript.encode('utf-8'))
+                    except Exception:
+                        pass
 
         if not transcript:
             continue
 
-        # Load or generate analysis
-        analysis_path = os.path.join(batch_folder, f"{filename}_analysis.json")
+        # 3. AI ANALYSIS FETCH / GENERATE
         analysis = None
-        if os.path.exists(analysis_path):
-            try:
-                with open(analysis_path, "r", encoding="utf-8") as f:
-                    analysis = json.load(f)
-            except Exception:
-                analysis = None
+        
+        # Check S3 JSON pre-fetch
+        if call_id in s3_analytics:
+            analysis = s3_analytics[call_id]
+        
+        # Check local cache
+        if not analysis:
+            analysis_path = os.path.join(batch_folder, f"{filename}_analysis.json")
+            if os.path.exists(analysis_path):
+                try:
+                    with open(analysis_path, "r", encoding="utf-8") as f:
+                        analysis = json.load(f)
+                except Exception:
+                    analysis = None
 
+        # Fallback to DeepSeek
         if not analysis:
             caller_info = f"From: {call.get('From', 'Unknown')} → To: {call.get('To', 'Unknown')}"
             analysis, error = analyze_call(transcript, caller_info, deepseek_api_key)
