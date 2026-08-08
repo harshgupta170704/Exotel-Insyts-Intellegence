@@ -5,3 +5,4 @@ requests
 altair
 psycopg2-binary
 toml
+python-dotenv
