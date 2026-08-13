@@ -13,6 +13,7 @@ Mirrors the Exotel call_analyzer exactly in field structure and prompt design.
 import os
 import json
 import requests
+from semantic_mapper import semantically_map_product
 
 # ──────────────────────────────────────────────
 # Classification Prompt (matches Exotel structure)
@@ -23,26 +24,27 @@ CLASSIFICATION_PROMPT = """You are an expert call center analyst. Analyze the fo
 
 1. "sentiment": One of "positive", "negative", "neutral"
 
-2. "category": Choose the most appropriate Level 1 category from the following exact strings:
-   "Order related help", "Order Not Yet Shipped", "Shipped but Not Delivered", "Delivery Marked but Not Received", "Wrong Product Received", "Product Quality Issue", "Cancellation Request", "Refund Not Received", "Payment Issues", "Coupon Not Working", "Website / App Issue", "Item Missing", "Address / Phone Update", "Invoice Required", "Warranty Registration", "Want to buy - FBT SE ha", "Asking for Shipping Fee", "Wants to buy / Need Cc", "Wants to buy Attachme", "Pincode not serviceable", "Consumer Forum Escala", "Requesting for Return", "Snapmint EMI Query", "Order Modification", "Feedback / Suggestions", "Queries", "Others", "Marketing", "Inbound Calls"
+2 & 3. "category" and "subcategory": Choose the most appropriate Level 1 category and its corresponding Level 2 subcategory from the following hierarchical list. You MUST pick a valid pair. If a category has no subcategories listed, set "subcategory" to null.
 
-3. "subcategory": Choose the most appropriate Level 2 subcategory from the following exact strings, or null if none fit:
-   "Product Damaged", "Product Defective", "Product Expired", "Warranty Claim", "Less Quantity", "Skin allergy", "used product received", "Cool mode complaint", "Courier Delay - Delhivery", "Courier Delay - Blitz", "Stuck in Transit", "RTO in Transit", "Pick Complete", "Courier Delay - Ekart", "Courier Delay - Sky Air", "Order shipped timely, as..."
+- "Shipped but Not Delivered" (Valid Subcategories: "Stuck in Transit", "RTO in Transit", "Courier Delay - Delhivery", "Courier Delay - Blitz", "Courier Delay - Ekart", "Courier Delay - Sky Air")
+- "Order related help" (Valid Subcategories: "Stuck in Transit", "RTO in Transit", "Order shipped timely, as...", null)
+- "Product Quality Issue" (Valid Subcategories: "Product Damaged", "Product Defective", "Product Expired", "Skin allergy", "used product received", "Cool mode complaint")
+- "Item Missing" (Valid Subcategories: "Less Quantity")
+- "Warranty Registration" (Valid Subcategories: "Warranty Claim")
+- Other valid categories (subcategory MUST be null): "Order Not Yet Shipped", "Delivery Marked but Not Received", "Wrong Product Received", "Cancellation Request", "Refund Not Received", "Payment Issues", "Coupon Not Working", "Website / App Issue", "Address / Phone Update", "Invoice Required", "Want to buy - FBT SE ha", "Asking for Shipping Fee", "Wants to buy / Need Cc", "Wants to buy Attachme", "Pincode not serviceable", "Consumer Forum Escala", "Requesting for Return", "Snapmint EMI Query", "Order Modification", "Feedback / Suggestions", "Queries", "Marketing", "Inbound Calls", "Others"
 
-4. "product_mentioned": The product or service discussed in the call. Semantically map to the specific product from the catalog below, or return "cant classify" if no product is mentioned.
-
-PRODUCT CATALOG FOR MAPPING:
-1. Shaving Products: Cartridge razors, Safety razors, Disposable razors, Razor blade cartridges, Shaving cream, Shaving foam, Shaving gel, Shaving brush, Pre-shave scrub, Pre-shave oil, Post-shave balm, Alum bar, Shaving kits
-2. Beard Care: Beard growth oil, Beard wash, Beard shampoo, Beard conditioner, Beard wax, Beard styling cream, Beard comb, Beard grooming kits
-3. Trimmers & Grooming Devices: Full body trimmer, Beard trimmer, Nose & ear trimmer, Multi-grooming kits, Hair clipping attachments, Replacement blades, Charging accessories
-4. Face Care / Skincare: Face wash, Charcoal, Coffee, Anti-acne, Face scrub, Face masks, Charcoal Peel-off Mask, Sheet masks, Moisturizer, Face cream, Sunscreen, Serums, Lip balm
-5. Bath & Body: Body wash, Bath soaps, Charcoal soap, Neem soap, Body lotion, Deodorants, Roll-ons, Talc, Body wipes
-6. Fragrances: Eau de Parfum (EDP), Perfume gift sets, Body perfumes, Deodorant sprays, Pocket perfumes, Perfume combos, Venice, Mexico, Valencia, Kyoto, Gotham, Sicily, Monaco
-7. Hair Care: Hair wax, Hair clay, Hair styling cream, Hair serum, Hair shampoo, Hair conditioner
-8. Hair Removal: Body wax strips, Facial wax strips, Sensitive skin wax strips
-9. Grooming Kits & Gift Sets: Shaving starter kit, Premium shaving kit, Beard grooming kit, Perfume gift box, Trimmer gift set, Festive gift hampers, Travel grooming kit
-10. Men's Grooming Combos: Face wash + scrub, Shaving combo, Beard combo, Perfume combo, Body care combo, Daily grooming kit
-11. Women's Products: Face razors, Body razors, Wax strips, Body care products, Skincare essential
+4. "product_mentioned": Map the customer's mentioned product to EXACTLY ONE of the following 11 categories (or "No Product Mentioned" if none fit):
+   1. Shaving Products
+   2. Beard Care
+   3. Trimmers & Grooming Devices
+   4. Face Care / Skincare
+   5. Bath & Body
+   6. Fragrances
+   7. Hair Care
+   8. Hair Removal
+   9. Grooming Kits & Gift Sets
+   10. Men's Grooming Combos
+   11. Women's Products
 
 5. "customer_satisfied": true if the customer seemed satisfied at the END of the call, false if not, null if unclear or call was too short
 
@@ -56,8 +58,9 @@ PRODUCT CATALOG FOR MAPPING:
 
 **Rules:**
 - Return ONLY valid JSON, no markdown, no explanation
-- If the transcript is too short or unintelligible (e.g., just IVR prompts, silence, or <20 words), return:
-  {"sentiment": "neutral", "category": "Others", "subcategory": null, "product_mentioned": "cant classify", "customer_satisfied": null, "resolution_given": false, "resolution_satisfactory": null, "call_quality": "average", "brief_summary": "Call too short or unintelligible"}
+- product_mentioned MUST be exactly one of the 11 options.
+- If the transcript is completely empty or contains only unintelligible IVR prompts (with no customer/agent conversation), return:
+  {"sentiment": "neutral", "category": "Others", "subcategory": null, "product_mentioned": "No Product Mentioned", "customer_satisfied": null, "resolution_given": false, "resolution_satisfactory": null, "call_quality": "average", "brief_summary": "Call empty or unintelligible"}
 """
 
 VALID_SENTIMENTS = {"positive", "negative", "neutral"}
@@ -112,38 +115,62 @@ def analyze_call(transcript, caller_info, deepseek_api_key):
         return None, f"Request failed: {e}"
 
 
+VALID_CATEGORIES = {
+    "Order related help", "Order Not Yet Shipped", "Shipped but Not Delivered", 
+    "Delivery Marked but Not Received", "Wrong Product Received", "Product Quality Issue", 
+    "Cancellation Request", "Refund Not Received", "Payment Issues", "Coupon Not Working", 
+    "Website / App Issue", "Item Missing", "Address / Phone Update", "Invoice Required", 
+    "Warranty Registration", "Want to buy - FBT SE ha", "Asking for Shipping Fee", 
+    "Wants to buy / Need Cc", "Wants to buy Attachme", "Pincode not serviceable", 
+    "Consumer Forum Escala", "Requesting for Return", "Snapmint EMI Query", 
+    "Order Modification", "Feedback / Suggestions", "Queries", "Others", "Marketing", "Inbound Calls"
+}
+VALID_SUBCATEGORIES = {
+    "Product Damaged", "Product Defective", "Product Expired", "Warranty Claim", 
+    "Less Quantity", "Skin allergy", "used product received", "Cool mode complaint", 
+    "Courier Delay - Delhivery", "Courier Delay - Blitz", "Stuck in Transit", 
+    "RTO in Transit", "Pick Complete", "Courier Delay - Ekart", "Courier Delay - Sky Air", 
+    "Order shipped timely, as..."
+}
+
+VALID_HIERARCHY = {
+    "Shipped but Not Delivered": {"Stuck in Transit", "RTO in Transit", "Courier Delay - Delhivery", "Courier Delay - Blitz", "Courier Delay - Ekart", "Courier Delay - Sky Air"},
+    "Order related help": {"Stuck in Transit", "RTO in Transit", "Order shipped timely, as..."},
+    "Product Quality Issue": {"Product Damaged", "Product Defective", "Product Expired", "Skin allergy", "used product received", "Cool mode complaint"},
+    "Item Missing": {"Less Quantity"},
+    "Warranty Registration": {"Warranty Claim"}
+}
+
 def map_to_exotel(raw_cat, raw_subcat):
     if not isinstance(raw_cat, str): raw_cat = ""
     if not isinstance(raw_subcat, str): raw_subcat = ""
     
+    # Check if it's a perfectly valid hierarchical pair
+    if raw_cat in VALID_CATEGORIES:
+        if raw_cat in VALID_HIERARCHY:
+            if raw_subcat in VALID_HIERARCHY[raw_cat]:
+                return raw_cat, raw_subcat
+        else:
+            # For categories with no subcategories, subcat should be null
+            return raw_cat, None
+            
+    # Fuzzy mapping fallback
     combined = f"{raw_cat} {raw_subcat}".lower()
     
-    # 1. Product Quality Issue
     if "quality" in combined or "damage" in combined or "defect" in combined or "expire" in combined or "allergy" in combined or "used product" in combined or "cool mode" in combined:
         new_cat = "Product Quality Issue"
         if "damage" in combined: new_subcat = "Product Damaged"
         elif "defect" in combined: new_subcat = "Product Defective"
-        elif "expire" in combined or "allergy" in combined: new_subcat = "Product Expired/Allergy"
-        else: new_subcat = "Product Quality Issue"
+        elif "expire" in combined: new_subcat = "Product Expired"
+        elif "allergy" in combined: new_subcat = "Skin allergy"
+        elif "used" in combined: new_subcat = "used product received"
+        elif "cool" in combined: new_subcat = "Cool mode complaint"
+        else: new_subcat = None
         
-    # 2. Cancellation Request
     elif "cancel" in combined:
         new_cat = "Cancellation Request"
-        new_subcat = "Cancellation"
+        new_subcat = None
         
-    # 3. Order related help
-    elif "order" in combined:
-        new_cat = "Order related help"
-        if "stuck" in combined: new_subcat = "Stuck in Transit"
-        elif "rto" in combined: new_subcat = "RTO in Transit"
-        else: new_subcat = "Order Inquiry"
-        
-    # 4. Refund Not Received
-    elif "refund" in combined:
-        new_cat = "Refund Not Received"
-        new_subcat = "Refund Delay"
-        
-    # 5. Shipped but Not Delivered
     elif "shipped" in combined or "delivery" in combined or "delay" in combined or "delhivery" in combined or "blitz" in combined or "ekart" in combined or "sky air" in combined:
         new_cat = "Shipped but Not Delivered"
         if "stuck" in combined or "delay" in combined: new_subcat = "Stuck in Transit"
@@ -152,36 +179,45 @@ def map_to_exotel(raw_cat, raw_subcat):
         elif "blitz" in combined: new_subcat = "Courier Delay - Blitz"
         elif "ekart" in combined: new_subcat = "Courier Delay - Ekart"
         elif "sky air" in combined: new_subcat = "Courier Delay - Sky Air"
-        else: new_subcat = "Delivery Delay"
+        else: new_subcat = None
         
-    # 6. Warranty Registration
+    elif "order" in combined:
+        new_cat = "Order related help"
+        if "stuck" in combined: new_subcat = "Stuck in Transit"
+        elif "rto" in combined: new_subcat = "RTO in Transit"
+        else: new_subcat = None
+        
+    elif "refund" in combined:
+        new_cat = "Refund Not Received"
+        new_subcat = None
+        
     elif "warranty" in combined:
         new_cat = "Warranty Registration"
         new_subcat = "Warranty Claim"
         
-    # 7. Address / Phone Update
     elif "address" in combined or "phone" in combined:
         new_cat = "Address / Phone Update"
-        new_subcat = "Details Update"
+        new_subcat = None
         
-    # 8. Feedback / Suggestions
     elif "feedback" in combined or "suggest" in combined:
         new_cat = "Feedback / Suggestions"
-        new_subcat = "Feedback"
+        new_subcat = None
         
-    # 9. Payment Issues
     elif "payment" in combined or "money" in combined:
         new_cat = "Payment Issues"
-        new_subcat = "Payment Failure"
+        new_subcat = None
         
-    # 10. Item Missing
     elif "missing" in combined or "less quantity" in combined:
         new_cat = "Item Missing"
-        new_subcat = "Missing Item"
+        new_subcat = "Less Quantity"
+        
+    elif "query" in combined or "queries" in combined:
+        new_cat = "Queries"
+        new_subcat = None
         
     else:
         new_cat = "Others"
-        new_subcat = "General Query"
+        new_subcat = None
         
     return new_cat, new_subcat
 
@@ -196,12 +232,15 @@ def _parse_and_validate(json_str):
     if data.get("sentiment") not in VALID_SENTIMENTS:
         data["sentiment"] = "neutral"
         
-    # Apply strict 29-item Exotel mapping
+    # Apply strict Exotel mapping
     raw_cat = data.get("category", "")
     raw_subcat = data.get("subcategory", "")
     new_cat, new_subcat = map_to_exotel(raw_cat, raw_subcat)
     data["category"] = new_cat
     data["subcategory"] = new_subcat
+    
+    # Strictly map product
+    data["product_mentioned"] = semantically_map_product(data.get("product_mentioned", ""))
     
     if data.get("call_quality") not in VALID_QUALITIES:
         data["call_quality"] = "average"
@@ -296,7 +335,8 @@ def save_daily_analytics(batch_folder, analytics_list):
 # S3 Operations
 # ──────────────────────────────────────────────
 def get_analytics_s3_key(base_prefix, date_str, year, month):
-    return f"{base_prefix}analytics/year={year}/month={month}/{date_str}_call_analytics.json"
+    suffix = "_call_analytics.json"
+    return f"{base_prefix}analytics/year={year}/month={month}/{date_str}{suffix}"
 
 
 def upload_daily_analytics_to_s3(s3_client, bucket, base_prefix, date_str, year, month, analytics_list):

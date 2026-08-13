@@ -136,7 +136,7 @@ def main():
     elevenlabs_key = secrets.get("elevenlabs_api_key")
     deepseek_key = secrets.get("deepseek_api_key")
     aws_config = secrets.get("aws", {})
-    cache_dir = os.environ.get("RECORDING_CACHE_DIR", r"C:\Users\harsh\Downloads\Harsh-callerdesk")
+    cache_dir = os.environ.get("RECORDING_CACHE_DIR", os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cache")))
     s3_prefix = aws_config.get("s3_prefix", "CallerDesk/")
     base_prefix = s3_prefix if s3_prefix.endswith('/') else f"{s3_prefix}/"
 
@@ -292,7 +292,7 @@ def main():
             with open(transcript_path, "r", encoding="utf-8") as f:
                 transcript = f.read().strip()
 
-            if not transcript or transcript.startswith("Error") or transcript.startswith("Request failed"):
+            if not transcript or transcript.startswith("Error") or transcript.startswith("Request failed") or transcript.startswith("ElevenLabs") or transcript == "API credits over":
                 no_transcript += 1
                 continue
 

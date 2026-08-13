@@ -7,4 +7,5 @@ services:
       - "1903:1903"
     volumes:
       - ./cache:/app/downloads
+      - ./downloaded_data:/app/downloaded_data
     restart: unless-stopped

@@ -9,17 +9,23 @@ except ImportError:
     st = None
 
 def get_db_connection():
-    # Attempt to load from Streamlit secrets, fallback to env vars, fallback to hardcoded defaults
+    # Attempt to load from env vars or hardcoded defaults
     host = os.environ.get("POSTGRES_HOST", "postgres")
     port = int(os.environ.get("POSTGRES_PORT", 5432))
     user = os.environ.get("POSTGRES_USER", "exotel_user")
     password = os.environ.get("POSTGRES_PASSWORD", "exotel_password")
     dbname = os.environ.get("POSTGRES_DB", "exotel_db")
 
-    if st:
+    secrets_path = os.path.join(os.path.dirname(__file__), "callerdesk-audio-player", ".streamlit", "secrets.toml")
+    if not os.path.exists(secrets_path):
+        secrets_path = os.path.join(os.path.dirname(__file__), "callerdesk-ui", ".streamlit", "secrets.toml")
+    if os.path.exists(secrets_path):
         try:
-            if "postgres" in st.secrets:
-                db_config = st.secrets["postgres"]
+            import toml
+            with open(secrets_path, "r") as f:
+                secrets = toml.load(f)
+            if "postgres" in secrets:
+                db_config = secrets["postgres"]
                 host = db_config.get("host", host)
                 port = db_config.get("port", port)
                 user = db_config.get("user", user)
@@ -27,24 +33,6 @@ def get_db_connection():
                 dbname = db_config.get("dbname", dbname)
         except Exception:
             pass
-    
-    # Fallback: manually read secrets.toml if st wasn't available or didn't have secrets
-    if not st or "postgres" not in getattr(st, "secrets", {}):
-        secrets_path = os.path.join(os.path.dirname(__file__), "callerdesk-audio-player", ".streamlit", "secrets.toml")
-        if os.path.exists(secrets_path):
-            try:
-                import toml
-                with open(secrets_path, "r") as f:
-                    secrets = toml.load(f)
-                if "postgres" in secrets:
-                    db_config = secrets["postgres"]
-                    host = db_config.get("host", host)
-                    port = db_config.get("port", port)
-                    user = db_config.get("user", user)
-                    password = db_config.get("password", password)
-                    dbname = db_config.get("dbname", dbname)
-            except Exception:
-                pass
 
     conn = psycopg2.connect(
         host=host,
@@ -71,13 +59,15 @@ def init_db():
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
-        # Create table for raw exotel JSON calls
+        # Create table for unified raw metadata from Exotel and CallerDesk
         cur.execute("""
-            CREATE TABLE IF NOT EXISTS raw_exotel_data (
-                call_sid VARCHAR(100) PRIMARY KEY,
-                date_created TIMESTAMP,
+            CREATE TABLE IF NOT EXISTS raw_call_metadata (
+                call_id VARCHAR(100) PRIMARY KEY,
+                date_str DATE,
                 from_num VARCHAR(50),
                 to_num VARCHAR(50),
+                duration INT,
+                status VARCHAR(50),
                 data JSONB,
                 inserted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -88,7 +78,7 @@ def init_db():
     except Exception as e:
         print(f"Failed to initialize database: {e}")
 
-def upsert_raw_exotel_data(calls_list):
+def upsert_raw_metadata(date_str, calls_list):
     if not calls_list:
         return False, "Empty calls list"
         
@@ -97,30 +87,49 @@ def upsert_raw_exotel_data(calls_list):
         cur = conn.cursor()
         
         query = """
-            INSERT INTO raw_exotel_data (call_sid, date_created, from_num, to_num, data)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (call_sid) DO UPDATE 
+            INSERT INTO raw_call_metadata (call_id, date_str, from_num, to_num, duration, status, data)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (call_id) DO UPDATE 
             SET 
-                date_created = EXCLUDED.date_created,
+                date_str = EXCLUDED.date_str,
                 from_num = EXCLUDED.from_num,
                 to_num = EXCLUDED.to_num,
+                duration = EXCLUDED.duration,
+                status = EXCLUDED.status,
                 data = EXCLUDED.data;
         """
         
         for record in calls_list:
-            call_sid = record.get("Sid")
-            if not call_sid:
+            # Exotel uses 'Sid', CallerDesk uses 'Id'
+            call_id = record.get("Sid") or record.get("Id")
+            if not call_id:
                 continue
                 
-            date_created = record.get("DateCreated")
-            from_num = record.get("From", "Unknown")
-            to_num = record.get("To", "Unknown")
+            from_num = record.get("From", "")
+            to_num = record.get("To", "")
+            duration = record.get("Duration", 0)
+            # Enforce status logic based on audio presence
+            recording_url = record.get("RecordingUrl") or record.get("file") or ""
+            if recording_url and str(recording_url).strip() and str(recording_url).strip() != "None":
+                status = "COMPLETED"
+            else:
+                status = "MISSED"
+                
+            record["Status"] = status
+            
+            # Ensure duration is int
+            try:
+                duration = int(duration)
+            except (ValueError, TypeError):
+                duration = 0
             
             cur.execute(query, (
-                call_sid, 
-                date_created, 
+                call_id, 
+                date_str, 
                 from_num, 
                 to_num, 
+                duration,
+                status,
                 json.dumps(record)
             ))
             
@@ -130,6 +139,55 @@ def upsert_raw_exotel_data(calls_list):
         return True, None
     except Exception as e:
         return False, str(e)
+
+def fetch_analytics_from_postgres(start_date, end_date):
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT data FROM exotel_call_analytics 
+            WHERE date_str >= %s AND date_str <= %s
+            ORDER BY created_at DESC;
+        """, (start_date, end_date))
+        records = cur.fetchall()
+        cur.close()
+        conn.close()
+        return True, [r[0] for r in records]
+    except Exception as e:
+        return False, str(e)
+
+def fetch_raw_metadata_from_postgres(start_date, end_date):
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT data FROM raw_call_metadata 
+            WHERE date_str >= %s AND date_str <= %s;
+        """, (start_date, end_date))
+        records = cur.fetchall()
+        cur.close()
+        conn.close()
+        return True, [r[0] for r in records]
+    except Exception as e:
+        return False, str(e)
+
+def get_raw_exotel_data(start_date, end_date):
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT data FROM raw_exotel_data 
+            WHERE date_created >= %s::timestamp AND date_created < (%s::date + interval '1 day');
+        """, (start_date, end_date))
+        records = []
+        for row in cur.fetchall():
+            records.append(row[0])
+        cur.close()
+        conn.close()
+        return records
+    except Exception as e:
+        print(f"Error fetching raw exotel data from DB: {e}")
+        return []
 
 def upsert_analytics_to_postgres(date_str, analytics_list):
     if not analytics_list:

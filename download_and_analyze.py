@@ -4,8 +4,16 @@ import requests
 import io
 from datetime import datetime
 import boto3
+import argparse
+import io
+import csv
+import zipfile
 import toml
-from db_manager import upsert_analytics_to_postgres, init_db, check_call_exists
+from db_manager import upsert_analytics_to_postgres, init_db, check_call_exists, upsert_raw_metadata
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'callerdesk-audio-player'))
+from call_analyzer import map_to_exotel
+from semantic_mapper import semantically_map_product
 import time
 
 # Parse secrets.toml instead of .env
@@ -30,96 +38,65 @@ def get_s3_client():
         region_name=aws_secrets.get("region", os.getenv("AWS_REGION", "ap-south-1"))
     )
 
-def map_to_exotel(raw_cat, raw_subcat):
-    if not isinstance(raw_cat, str): raw_cat = ""
-    if not isinstance(raw_subcat, str): raw_subcat = ""
-    
-    combined = f"{raw_cat} {raw_subcat}".lower()
-    
-    # 1. Product Quality Issue
-    if "quality" in combined or "damage" in combined or "defect" in combined or "expire" in combined or "allergy" in combined or "used product" in combined or "cool mode" in combined:
-        new_cat = "Product Quality Issue"
-        if "damage" in combined: new_subcat = "Product Damaged"
-        elif "defect" in combined: new_subcat = "Product Defective"
-        elif "expire" in combined or "allergy" in combined: new_subcat = "Product Expired/Allergy"
-        else: new_subcat = "Product Quality Issue"
-        
-    # 2. Cancellation Request
-    elif "cancel" in combined:
-        new_cat = "Cancellation Request"
-        new_subcat = "Cancellation"
-        
-    # 3. Order related help
-    elif "order" in combined:
-        new_cat = "Order related help"
-        if "stuck" in combined: new_subcat = "Stuck in Transit"
-        elif "rto" in combined: new_subcat = "RTO in Transit"
-        else: new_subcat = "Order Inquiry"
-        
-    # 4. Refund Not Received
-    elif "refund" in combined:
-        new_cat = "Refund Not Received"
-        new_subcat = "Refund Delay"
-        
-    # 5. Shipped but Not Delivered
-    elif "shipped" in combined or "delivery" in combined or "delay" in combined:
-        new_cat = "Shipped but Not Delivered"
-        if "stuck" in combined: new_subcat = "Stuck in Transit"
-        elif "rto" in combined: new_subcat = "RTO in Transit"
-        else: new_subcat = "Delivery Delay"
-        
-    # 6. Warranty Registration
-    elif "warranty" in combined:
-        new_cat = "Warranty Registration"
-        new_subcat = "Warranty Claim"
-        
-    # 7. Address / Phone Update
-    elif "address" in combined or "phone" in combined:
-        new_cat = "Address / Phone Update"
-        new_subcat = "Details Update"
-        
-    # 8. Feedback / Suggestions
-    elif "feedback" in combined or "suggest" in combined:
-        new_cat = "Feedback / Suggestions"
-        new_subcat = "Feedback"
-        
-    # 9. Payment Issues
-    elif "payment" in combined or "money" in combined:
-        new_cat = "Payment Issues"
-        new_subcat = "Payment Failure"
-        
-    # 10. Item Missing
-    elif "missing" in combined or "less quantity" in combined:
-        new_cat = "Item Missing"
-        new_subcat = "Missing Item"
-        
-    else:
-        new_cat = "Others"
-        new_subcat = "General Query"
-        
-    return new_cat, new_subcat
 
 
-def fetch_metadata_from_s3(start_date: str, end_date: str) -> list:
+def fetch_metadata_from_s3(start_date: str, end_date: str):
     """
     Reads the JSON metadata file uploaded by the C# Connector.
+    Returns (calls_list, actual_prefix)
     """
     s3_client = get_s3_client()
     dt = datetime.strptime(start_date, "%Y-%m-%d")
     year = dt.strftime("%Y")
     month = dt.strftime("%m")
     
-    prefix = S3_PREFIX if S3_PREFIX.endswith("/") else f"{S3_PREFIX}/"
-    s3_key = f"{prefix}metadata/year={year}/month={month}/{start_date}_to_{end_date}_calls.json"
+    prefixes_to_try = [
+        S3_PREFIX if S3_PREFIX.endswith("/") else f"{S3_PREFIX}/",
+        "Exotel/",
+        "exotel-processed/"
+    ]
     
-    try:
-        print(f"Downloading metadata from S3: {s3_key}")
-        response = s3_client.get_object(Bucket=S3_BUCKET_NAME, Key=s3_key)
-        json_content = response['Body'].read().decode('utf-8')
-        return json.loads(json_content)
-    except Exception as e:
-        print(f"Failed to fetch metadata from S3. Ensure the C# Connector has run for this date. Error: {e}")
-        return []
+    for prefix in prefixes_to_try:
+        s3_key = f"{prefix}metadata/year={year}/month={month}/{start_date}_to_{end_date}_calls.json"
+        try:
+            print(f"Trying to download metadata from S3: {s3_key}")
+            response = s3_client.get_object(Bucket=S3_BUCKET_NAME, Key=s3_key)
+            json_content = response['Body'].read().decode('utf-8')
+            return json.loads(json_content), prefix, False
+        except Exception:
+            pass
+            
+        # If JSON not found, try finding Exotel's zip file with metadata.csv
+        zip_key = f"{prefix}archives/year={year}/month={month}/{start_date}.zip"
+        try:
+            print(f"JSON not found. Trying to find Exotel zip archive: {zip_key}")
+            response = s3_client.get_object(Bucket=S3_BUCKET_NAME, Key=zip_key)
+            with zipfile.ZipFile(io.BytesIO(response['Body'].read())) as zf:
+                if "metadata.csv" in zf.namelist():
+                    csv_str = zf.read("metadata.csv").decode('utf-8')
+                    reader = csv.DictReader(io.StringIO(csv_str))
+                    calls = []
+                    for row in reader:
+                        # Exotel csv: CallSid,Filename,Duration,From,To,DateCreated,Status
+                        # Map to JSON format for callerdesk
+                        calls.append({
+                            "Id": row.get("CallSid", ""),
+                            "From": row.get("From", ""),
+                            "To": row.get("To", ""),
+                            "Duration": int(row.get("Duration", 0) or 0),
+                            "DateCreated": row.get("DateCreated", ""),
+                            "Status": "COMPLETED" if row.get("Status", "").lower() == "success" else row.get("Status", ""),
+                            "Filename": row.get("Filename", ""),
+                            "RecordingUrl": row.get("RecordingUrl", "") or row.get("Filename", "")
+                        })
+                    print(f"Successfully loaded {len(calls)} calls from metadata.csv inside Exotel Zip!")
+                    return calls, prefix, True
+        except Exception as e:
+            print(f"Exception while parsing Exotel zip {zip_key}: {e}")
+            continue
+            
+    print(f"Failed to fetch metadata from S3. Searched across {prefixes_to_try}.")
+    return [], None, False
         
 
 def download_audio(recording_url: str) -> bytes:
@@ -175,13 +152,16 @@ def analyze_call_with_deepseek(transcript: str, call: dict) -> dict:
 
     1. "sentiment": One of "positive", "negative", "neutral"
 
-    2. "category": Choose the most appropriate Level 1 category from the following exact strings:
-       "Order related help", "Order Not Yet Shipped", "Shipped but Not Delivered", "Delivery Marked but Not Received", "Wrong Product Received", "Product Quality Issue", "Cancellation Request", "Refund Not Received", "Payment Issues", "Coupon Not Working", "Website / App Issue", "Item Missing", "Address / Phone Update", "Invoice Required", "Warranty Registration", "Want to buy - FBT SE ha", "Asking for Shipping Fee", "Wants to buy / Need Cc", "Wants to buy Attachme", "Pincode not serviceable", "Consumer Forum Escala", "Requesting for Return", "Snapmint EMI Query", "Order Modification", "Feedback / Suggestions", "Queries", "Others", "Marketing", "Inbound Calls"
+    2 & 3. "category" and "subcategory": Choose the most appropriate Level 1 category and its corresponding Level 2 subcategory from the following hierarchical list. You MUST pick a valid pair. If a category has no subcategories listed, set "subcategory" to null.
 
-    3. "subcategory": Choose the most appropriate Level 2 subcategory from the following exact strings, or null if none fit:
-       "Product Damaged", "Product Defective", "Product Expired", "Warranty Claim", "Less Quantity", "Skin allergy", "used product received", "Cool mode complaint", "Courier Delay - Delhivery", "Courier Delay - Blitz", "Stuck in Transit", "RTO in Transit", "Pick Complete", "Courier Delay - Ekart", "Courier Delay - Sky Air", "Order shipped timely, as..."
+    - "Shipped but Not Delivered" (Valid Subcategories: "Stuck in Transit", "RTO in Transit", "Courier Delay - Delhivery", "Courier Delay - Blitz", "Courier Delay - Ekart", "Courier Delay - Sky Air")
+    - "Order related help" (Valid Subcategories: "Stuck in Transit", "RTO in Transit", "Order shipped timely, as...", null)
+    - "Product Quality Issue" (Valid Subcategories: "Product Damaged", "Product Defective", "Product Expired", "Skin allergy", "used product received", "Cool mode complaint")
+    - "Item Missing" (Valid Subcategories: "Less Quantity")
+    - "Warranty Registration" (Valid Subcategories: "Warranty Claim")
+    - Other valid categories (subcategory MUST be null): "Order Not Yet Shipped", "Delivery Marked but Not Received", "Wrong Product Received", "Cancellation Request", "Refund Not Received", "Payment Issues", "Coupon Not Working", "Website / App Issue", "Address / Phone Update", "Invoice Required", "Want to buy - FBT SE ha", "Asking for Shipping Fee", "Wants to buy / Need Cc", "Wants to buy Attachme", "Pincode not serviceable", "Consumer Forum Escala", "Requesting for Return", "Snapmint EMI Query", "Order Modification", "Feedback / Suggestions", "Queries", "Marketing", "Inbound Calls", "Others"
 
-    4. "product_mentioned": The product or service discussed in the call. You MUST semantically map the product to EXACTLY ONE of the following 11 categories (or return "No Product Mentioned" if none fit):
+    4. "product_mentioned": Map the customer's mentioned product to EXACTLY ONE of the following 11 categories (or "No Product Mentioned" if none fit):
        1. Shaving Products
        2. Beard Care
        3. Trimmers & Grooming Devices
@@ -224,6 +204,14 @@ def analyze_call_with_deepseek(transcript: str, call: dict) -> dict:
             content = result['choices'][0]['message']['content']
             content = content.replace('```json', '').replace('```', '').strip()
             parsed = json.loads(content)
+            
+            raw_cat = parsed.get("category", "")
+            raw_subcat = parsed.get("subcategory", "")
+            new_cat, new_subcat = map_to_exotel(raw_cat, raw_subcat)
+            parsed["category"] = new_cat
+            parsed["subcategory"] = new_subcat
+            parsed["product_mentioned"] = semantically_map_product(parsed.get("product_mentioned", ""))
+            
             parsed['raw_ai_response'] = content
             return parsed
         else:
@@ -233,24 +221,30 @@ def analyze_call_with_deepseek(transcript: str, call: dict) -> dict:
         print(f"Error calling DeepSeek: {e}")
         return {}
 
-def process_and_analyze(start_date: str, end_date: str, local_json_file: str = None):
+def process_and_analyze(start_date: str, end_date: str, local_json_file: str = None, force_rewrite: bool = False):
     init_db()
     
     dt = datetime.strptime(start_date, "%Y-%m-%d")
     year = dt.strftime("%Y")
     month = dt.strftime("%m")
-    prefix = S3_PREFIX if S3_PREFIX.endswith("/") else f"{S3_PREFIX}/"
     s3_client = get_s3_client()
     
     if local_json_file and os.path.exists(local_json_file):
         print(f"Loading metadata from local file: {local_json_file}")
         with open(local_json_file, 'r', encoding='utf-8') as f:
             calls = json.load(f)
+        prefix = S3_PREFIX if S3_PREFIX.endswith("/") else f"{S3_PREFIX}/"
+        fetched_from_zip = False
     else:
-        calls = fetch_metadata_from_s3(start_date, end_date)
+        calls, prefix, fetched_from_zip = fetch_metadata_from_s3(start_date, end_date)
     
     if not calls:
         return
+        
+    print(f"Upserting {len(calls)} raw metadata records to Postgres...")
+    success, msg = upsert_raw_metadata(start_date, calls)
+    if not success:
+        print(f"Warning: Failed to save raw metadata to Postgres: {msg}")
         
     # Filter immediately to only include answered calls with recordings
     calls = [
@@ -288,8 +282,10 @@ def process_and_analyze(start_date: str, end_date: str, local_json_file: str = N
     if not os.path.exists(local_cache_dir):
         os.makedirs(local_cache_dir)
     
-    zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED, False) as zip_file:
+    zip_path = os.path.join(local_cache_dir, f"{start_date}.zip")
+    files_to_cleanup = []
+    
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, False) as zip_file:
         # Add metadata.json to zip
         zip_file.writestr("metadata.json", json.dumps(calls, indent=2))
         
@@ -302,10 +298,11 @@ def process_and_analyze(start_date: str, end_date: str, local_json_file: str = N
             ext = ".wav" if ".wav" in recording_url.lower() else ".mp3"
             filename = f"{call_id}{ext}"
             local_audio_path = os.path.join(local_cache_dir, filename)
+            files_to_cleanup.append(local_audio_path)
             
             # --- Tier 1: Check Local DB and Cache ---
-            existing_data = check_call_exists(filename)
-            local_audio_exists = os.path.exists(local_audio_path)
+            existing_data = None if force_rewrite else check_call_exists(filename)
+            local_audio_exists = False if force_rewrite else os.path.exists(local_audio_path)
             
             if existing_data and local_audio_exists:
                 print(f"    [+] Found in Postgres AND local cache. Skipping.")
@@ -325,11 +322,20 @@ def process_and_analyze(start_date: str, end_date: str, local_json_file: str = N
                     print("    [+] Extracted audio from S3 archive to local cache.")
                     
             if not existing_data and call_id in s3_analytics:
-                print("    [+] Found analytics in S3 JSON. Restoring...")
                 record = s3_analytics[call_id]
-                analytics_list.append(record)
-                existing_data = record
+                transcript = str(record.get('transcript', '')).lower()
+                summary = str(record.get('brief_summary', '')).lower()
                 
+                # Separate handling for failed vs junk calls
+                if "api credits over" in transcript:
+                    print("    [-] Found API credits over in S3 JSON. Ignoring so it can be re-run.")
+                elif "short" in summary or "empty" in summary or "voicemail" in summary or "unintelligible" in summary:
+                    print("    [-] Found junk call in S3 JSON. Purging completely.")
+                    continue
+                else:
+                    print("    [+] Found analytics in S3 JSON. Restoring...")
+                    analytics_list.append(record)
+                    existing_data = record
             if existing_data and (local_audio_exists or audio_bytes):
                 # We have everything from local or S3
                 if audio_bytes:
@@ -359,12 +365,13 @@ def process_and_analyze(start_date: str, end_date: str, local_json_file: str = N
             # Check individual S3 transcript cache (if it somehow exists without full analytics)
             transcript = None
             s3_transcript_key = f"{prefix}transcripts/year={year}/month={month}/{call_id}_transcript.txt"
-            try:
-                obj = s3_client.get_object(Bucket=S3_BUCKET_NAME, Key=s3_transcript_key)
-                transcript = obj['Body'].read().decode('utf-8')
-                print("    [+] Found transcript in S3 cache. Skipping ElevenLabs.")
-            except Exception:
-                pass
+            if not force_rewrite:
+                try:
+                    obj = s3_client.get_object(Bucket=S3_BUCKET_NAME, Key=s3_transcript_key)
+                    transcript = obj['Body'].read().decode('utf-8')
+                    print("    [+] Found transcript in S3 cache. Skipping ElevenLabs.")
+                except Exception:
+                    pass
                 
             if not transcript:
                 print("    [+] Transcribing audio...")
@@ -428,18 +435,20 @@ def process_and_analyze(start_date: str, end_date: str, local_json_file: str = N
         success, msg = upsert_analytics_to_postgres(start_date, analytics_list)
         print(msg if success else f"Error saving to DB: {msg}")
 
-    print(f"Uploading {start_date}.zip archive to S3...")
-    try:
-        zip_buffer.seek(0)
-        s3_client.put_object(
-            Bucket=S3_BUCKET_NAME,
-            Key=s3_archive_key,
-            Body=zip_buffer.getvalue(),
-            ContentType="application/zip"
-        )
-        print(f"Successfully uploaded archive to s3://{S3_BUCKET_NAME}/{s3_archive_key}")
-    except Exception as e:
-        print(f"Failed to upload zip archive to S3: {e}")
+    if not fetched_from_zip:
+        print(f"Uploading {start_date}.zip archive to S3...")
+        try:
+            s3_client.upload_file(
+                Filename=zip_path,
+                Bucket=S3_BUCKET_NAME,
+                Key=s3_archive_key,
+                ExtraArgs={"ContentType": "application/zip"}
+            )
+            print(f"Successfully uploaded archive to s3://{S3_BUCKET_NAME}/{s3_archive_key}")
+        except Exception as e:
+            print(f"Failed to upload zip archive to S3: {e}")
+    else:
+        print(f"Skipping ZIP upload because {start_date}.zip already perfectly exists on S3 from Exotel.")
 
     if analytics_list:
         print("Uploading analytics JSON to S3...")
@@ -454,12 +463,28 @@ def process_and_analyze(start_date: str, end_date: str, local_json_file: str = N
         except Exception as e:
             print(f"Failed to upload analytics JSON to S3: {e}")
 
+    # Clean up local cache files to prevent 'No space left on device' errors
+    print("Cleaning up temporary audio files and archives...")
+    for fpath in files_to_cleanup:
+        if os.path.exists(fpath):
+            try:
+                os.remove(fpath)
+            except Exception:
+                pass
+    if os.path.exists(zip_path):
+        try:
+            os.remove(zip_path)
+        except Exception:
+            pass
+    print("Cleanup complete.")
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--start-date", help="Start date (YYYY-MM-DD)", default=datetime.now().strftime("%Y-%m-%d"))
     parser.add_argument("--end-date", help="End date (YYYY-MM-DD)", default=datetime.now().strftime("%Y-%m-%d"))
     parser.add_argument("--file", help="Path to a local JSON file (bypasses S3)", default=None)
+    parser.add_argument("--force", action="store_true", help="Force redownload and bypass existing data checks")
     args = parser.parse_args()
     
-    process_and_analyze(args.start_date, args.end_date, args.file)
+    process_and_analyze(args.start_date, args.end_date, args.file, args.force)

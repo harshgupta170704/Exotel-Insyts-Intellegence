@@ -15,6 +15,10 @@ Tabs: Overview | Agent Performance | Categories | Call Log | Daily Breakdown
 
 import os
 import json
+import sys
+import os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from db_manager import fetch_raw_metadata_from_postgres, get_raw_exotel_data
 import streamlit as st
 import pandas as pd
 import altair as alt
@@ -117,7 +121,7 @@ st.markdown("""
 try:
     aws_secrets = st.secrets["aws"]
     bucket_name = aws_secrets["bucket_name"]
-    exotel_prefix = aws_secrets.get("exotel_s3_prefix", "Exotel/")
+    exotel_prefix = aws_secrets.get("exotel_s3_prefix", "exotel-processed/")
     callerdesk_prefix = aws_secrets.get("callerdesk_s3_prefix", "CallerDesk/")
     s3_prefix = callerdesk_prefix
     base_prefix = s3_prefix if s3_prefix.endswith('/') else f"{s3_prefix}/"
@@ -131,7 +135,7 @@ region = aws_secrets.get("region")
 
 deepseek_api_key = st.secrets.get("deepseek_api_key")
 
-LOCAL_CACHE_DIR = os.environ.get("RECORDING_CACHE_DIR", r"C:\Users\harsh\Downloads\Insyt-Unified-Cache")
+LOCAL_CACHE_DIR = os.environ.get("RECORDING_CACHE_DIR", os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cache")))
 
 @st.cache_resource
 def get_s3_client():
@@ -204,23 +208,25 @@ if nav_mode == '📊 Raw Data (JSON)':
     start_str = current_start.strftime("%Y-%m-%d")
     end_str = current_end.strftime("%Y-%m-%d")
 
-    # Load metadata from local cache for the date range
+    # Load metadata from Postgres
     raw_calls = []
-    local_dates = scan_local_dates(LOCAL_CACHE_DIR)
-    for d_info in local_dates:
-        d = d_info["date"]
-        if start_str <= d <= end_str:
-            metadata_list = load_metadata(d_info["path"])
-            raw_calls.extend(metadata_list)
+    success, records = fetch_raw_metadata_from_postgres(start_str, end_str)
+    if success and records:
+        raw_calls = records
 
     if not raw_calls:
-        st.warning(f"No data found locally for {start_str} to {end_str}.")
+        st.warning(f"No data found in database for {start_str} to {end_str}.")
         st.stop()
 
     df_raw = pd.DataFrame(raw_calls)
 
+    # Exotel has DateCreated, CallerDesk has CreatedAt
+    if "CreatedAt" not in df_raw.columns and "DateCreated" in df_raw.columns:
+        df_raw["CreatedAt"] = df_raw["DateCreated"]
+
     if "CreatedAt" in df_raw.columns:
         df_raw["CreatedAt"] = pd.to_datetime(df_raw["CreatedAt"], errors='coerce')
+        
     if "Duration" in df_raw.columns:
         df_raw["Duration"] = pd.to_numeric(df_raw["Duration"], errors='coerce').fillna(0)
 
@@ -241,6 +247,64 @@ if nav_mode == '📊 Raw Data (JSON)':
     c5.metric("Avg Duration", f"{avg_dur:.1f}s")
 
     st.divider()
+
+    col_chart, col_repeat = st.columns([6, 4])
+    
+    with col_chart:
+        st.subheader("📈 Calls Per Day")
+        if "CreatedAt" in df_raw.columns:
+            daily_counts = df_raw.groupby(df_raw["CreatedAt"].dt.date).size().reset_index(name="Calls")
+            daily_counts.columns = ["Date", "Calls"]
+            
+            daily_counts["Date"] = daily_counts["Date"].astype(str)
+            
+            chart = alt.Chart(daily_counts).mark_bar(
+                cornerRadiusTopLeft=6, 
+                cornerRadiusTopRight=6,
+                color=alt.Gradient(
+                    gradient='linear',
+                    stops=[
+                        alt.GradientStop(color='#667eea', offset=0),
+                        alt.GradientStop(color='#764ba2', offset=1)
+                    ],
+                    x1=0, x2=0, y1=1, y2=0
+                )
+            ).encode(
+                x=alt.X("Date:N", title="Date", axis=alt.Axis(labelAngle=-45)),
+                y=alt.Y("Calls:Q", title="Number of Calls"),
+                tooltip=["Date", "Calls"]
+            ).properties(height=350)
+            st.altair_chart(chart, use_container_width=True)
+        else:
+            st.info("Date information not available.")
+
+    with col_repeat:
+        st.subheader("🔄 Repeated Callers")
+        if "From" in df_raw.columns:
+            valid_calls = df_raw[df_raw["From"].notna() & (df_raw["From"] != "") & (df_raw["From"].astype(str).str.lower() != "unknown")]
+            caller_counts = valid_calls["From"].value_counts().reset_index()
+            caller_counts.columns = ["Phone Number", "Total Calls"]
+            
+            if "Status" in valid_calls.columns:
+                picked_mask = valid_calls["Status"].astype(str).str.upper().isin(["ANSWER", "COMPLETED"])
+                picked_counts = valid_calls[picked_mask].groupby("From").size().reset_index(name="Picked")
+                caller_counts = caller_counts.merge(picked_counts, left_on="Phone Number", right_on="From", how="left").drop(columns=["From"], errors='ignore')
+                caller_counts["Picked"] = caller_counts["Picked"].fillna(0)
+                caller_counts["% Answered"] = (caller_counts["Picked"] / caller_counts["Total Calls"] * 100).round(1).astype(str) + "%"
+                caller_counts = caller_counts.drop(columns=["Picked"])
+                
+            repeated_callers = caller_counts[caller_counts["Total Calls"] > 1].head(100)
+            
+            if not repeated_callers.empty:
+                st.dataframe(repeated_callers, use_container_width=True, hide_index=True, height=350)
+            else:
+                st.info("No repeated callers found in this date range.")
+        else:
+            st.info("Caller information not available.")
+
+    st.divider()
+    st.subheader("📋 Raw Call Logs")
+
     display_cols = [c for c in ["CreatedAt", "From", "To", "Duration", "Status"] if c in df_raw.columns]
     st.dataframe(df_raw[display_cols].sort_values("CreatedAt", ascending=False) if display_cols else df_raw, use_container_width=True, hide_index=True)
 
@@ -354,10 +418,23 @@ with st.spinner("Loading analytics data..."):
     df = get_analytics_df(tuple(filtered_dates))
 
     if not df.empty:
+        # Clean up "Others" category when it's actually just a blank/short call
+        if "category" in df.columns and "brief_summary" in df.columns:
+            short_mask = (df["category"] == "Others") & (
+                df["brief_summary"].astype(str).str.contains(r'short|empty|unintelligible|voicemail', case=False, na=False)
+            )
+            df.loc[short_mask, "category"] = "Voicemail / Short Call"
+
+        # Prevent pandas from silently dropping rows with NaN in the sidebar filters
+        for col in ["sentiment", "category", "product_mentioned", "agent_phone", "customer_phone"]:
+            if col in df.columns:
+                df[col] = df[col].fillna("Unknown")
+        if "subcategory" in df.columns:
+            # Map null subcategories to their parent category name instead of "Not Applicable" for better UI
+            df["subcategory"] = df["subcategory"].fillna(df["category"])
+
         if "sentiment" in df.columns:
             df["sentiment"] = df["sentiment"].astype(str).str.lower()
-
-        # Removed short call recategorization as requested by user
 
         # Normalize product mentions
         if "product_mentioned" in df.columns:
@@ -603,6 +680,35 @@ with tab1:
         else:
             st.info("No specific products were identified in these calls.")
 
+    # Calls Per Day
+    st.markdown('<div class="section-header">Calls Per Day</div>', unsafe_allow_html=True)
+    if "date_str" in fdf.columns:
+        daily_calls = fdf.groupby("date_str").size().reset_index(name="Count")
+        chart_daily = alt.Chart(daily_calls).mark_bar(color="#647eea", cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+            x=alt.X("date_str:N", title="Date", axis=alt.Axis(labelAngle=-45)),
+            y=alt.Y("Count:Q", title="Number of Calls"),
+            tooltip=["date_str", "Count"]
+        ).properties(height=300)
+        st.altair_chart(chart_daily, use_container_width=True)
+
+    # Repeated Callers
+    st.markdown('<div class="section-header">Repeated Callers (Top 10)</div>', unsafe_allow_html=True)
+    if "customer_phone" in fdf.columns:
+        # Count how many times each customer phone called
+        top_callers = fdf.groupby("customer_phone").size().reset_index(name="Total Calls")
+        top_callers = top_callers.sort_values("Total Calls", ascending=False).head(10)
+        
+        # Only show if there is actually data
+        if not top_callers.empty and top_callers["Total Calls"].max() > 0:
+            chart_callers = alt.Chart(top_callers).mark_bar(color="#f45c43", cornerRadiusTopRight=4, cornerRadiusBottomRight=4).encode(
+                x=alt.X("Total Calls:Q", title="Total Calls"),
+                y=alt.Y("customer_phone:N", sort="-x", title="Customer Phone"),
+                tooltip=["customer_phone", "Total Calls"]
+            ).properties(height=300)
+            st.altair_chart(chart_callers, use_container_width=True)
+        else:
+            st.info("No customer phone data available to display repeated callers.")
+
     # Daily sentiment trend
     st.markdown('<div class="section-header">Daily Sentiment Trend</div>', unsafe_allow_html=True)
     if "date_str" in fdf.columns and "sentiment" in fdf.columns:
@@ -715,7 +821,7 @@ with tab3:
         if "category" in fdf.columns and "customer_satisfied" in fdf.columns:
             sat_data = fdf[fdf["customer_satisfied"].notna()].groupby("category").agg(
                 total=("customer_satisfied", "count"),
-                satisfied=("customer_satisfied", "sum")
+                satisfied=("customer_satisfied", lambda x: int(x.sum()))
             ).reset_index()
             sat_data["Satisfaction %"] = (pd.to_numeric(sat_data["satisfied"], errors="coerce") / pd.to_numeric(sat_data["total"], errors="coerce") * 100).round(0)
             sat_data.columns = ["Category", "Total (with data)", "Satisfied", "Satisfaction %"]

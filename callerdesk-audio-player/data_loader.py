@@ -16,33 +16,54 @@ from call_analyzer import (
 # ──────────────────────────────────────────────
 def scan_local_dates(cache_dir):
     """Scan local cache folder for all available dates."""
-    dates = []
-    if not os.path.exists(cache_dir):
-        return dates
-    for entry in sorted(os.listdir(cache_dir)):
-        full_path = os.path.join(cache_dir, entry)
-        if os.path.isdir(full_path) and len(entry) == 10 and entry[4] == '-':
-            audio_exts = ('.mp3', '.wav')
-            audio_count = len([f for f in os.listdir(full_path) if f.endswith(audio_exts)])
-            transcript_count = len([f for f in os.listdir(full_path) if f.endswith('_transcript.txt')])
-            analysis_count = len([f for f in os.listdir(full_path)
-                                  if f.endswith('_analysis.json') and f != 'call_analytics.json'])
-            has_daily = os.path.exists(os.path.join(full_path, 'call_analytics.json'))
-            
-            # Check for either Exotel's CSV or CallerDesk's JSON metadata
-            has_metadata = os.path.exists(os.path.join(full_path, 'metadata.json')) or \
-                           os.path.exists(os.path.join(full_path, 'metadata.csv'))
-            
-            dates.append({
-                "date": entry,
-                "path": full_path,
-                "audio_count": audio_count,
-                "transcript_count": transcript_count,
-                "analysis_count": analysis_count,
-                "has_daily_analytics": has_daily,
-                "has_metadata": has_metadata,
-            })
-    return dates
+    dates_map = {}
+    
+    dirs_to_scan = [cache_dir]
+    if cache_dir == "/app/downloads":
+        dirs_to_scan.append("/app/downloaded_data")
+    else:
+        # local fallback
+        parent = os.path.dirname(os.path.dirname(__file__))
+        dirs_to_scan.append(os.path.join(parent, "downloaded_data"))
+        dirs_to_scan.append(os.path.join(parent, "cache"))
+        
+    for d_dir in set(dirs_to_scan):
+        if not os.path.exists(d_dir):
+            continue
+        for entry in sorted(os.listdir(d_dir)):
+            full_path = os.path.join(d_dir, entry)
+            if os.path.isdir(full_path) and len(entry) == 10 and entry[4] == '-':
+                audio_exts = ('.mp3', '.wav')
+                audio_count = len([f for f in os.listdir(full_path) if f.endswith(audio_exts)])
+                transcript_count = len([f for f in os.listdir(full_path) if f.endswith('_transcript.txt')])
+                analysis_count = len([f for f in os.listdir(full_path)
+                                      if f.endswith('_analysis.json') and f != 'call_analytics.json'])
+                has_daily = os.path.exists(os.path.join(full_path, 'call_analytics.json'))
+                has_metadata = os.path.exists(os.path.join(full_path, 'metadata.json')) or \
+                               os.path.exists(os.path.join(full_path, 'metadata.csv'))
+                
+                if entry in dates_map:
+                    # Merge counts
+                    d = dates_map[entry]
+                    d["audio_count"] += audio_count
+                    d["transcript_count"] += transcript_count
+                    d["analysis_count"] += analysis_count
+                    d["has_daily_analytics"] = d["has_daily_analytics"] or has_daily
+                    d["has_metadata"] = d["has_metadata"] or has_metadata
+                    # We keep the first path for simplicity, or we could handle multiple paths. 
+                    # We'll just stick to the first path found for that date.
+                else:
+                    dates_map[entry] = {
+                        "date": entry,
+                        "path": full_path,
+                        "audio_count": audio_count,
+                        "transcript_count": transcript_count,
+                        "analysis_count": analysis_count,
+                        "has_daily_analytics": has_daily,
+                        "has_metadata": has_metadata,
+                    }
+                    
+    return sorted(list(dates_map.values()), key=lambda x: x["date"])
 
 def get_audio_files(batch_folder):
     if not os.path.exists(batch_folder):
@@ -59,9 +80,12 @@ def load_metadata_exotel(batch_folder):
         meta_list = []
         for _, row in df.iterrows():
             fname = str(row.get('Filename', ''))
-            if fname and fname != 'nan':
+            call_sid = str(row.get('CallSid', ''))
+            # Use fname if valid, else use call_sid
+            effective_id = fname if fname and fname != 'nan' else call_sid
+            if effective_id and effective_id != 'nan':
                 meta_list.append({
-                    'Id': fname.replace('.mp3', '').replace('.wav', ''),
+                    'Id': effective_id.replace('.mp3', '').replace('.wav', ''),
                     'From': str(row.get('From', 'Unknown')),
                     'To': str(row.get('To', 'Unknown')),
                     'CreatedAt': str(row.get('DateCreated', '')),
@@ -105,44 +129,54 @@ def build_meta_lookup(metadata_list, audio_files):
 # ──────────────────────────────────────────────
 # S3 Scanning
 # ──────────────────────────────────────────────
-def scan_s3_dates_with_prefix(s3_client, bucket, prefix):
-    dates = set()
-    try:
-        if prefix and not prefix.endswith('/'):
-            prefix += '/'
-        archives_prefix = f"{prefix}archives/" if not prefix.endswith('archives/') else prefix
-        if not prefix:
-            # if prefix is blank, meaning root, just look for archives/
-            archives_prefix = "archives/"
+def get_db_connection():
+    import psycopg2
+    import os
+    import toml
+    host = "postgres"
+    port = 5432
+    user = "exotel_user"
+    password = "exotel_password"
+    dbname = "exotel_db"
+    
+    secrets_path = os.path.join(os.path.dirname(__file__), ".streamlit", "secrets.toml")
+    if os.path.exists(secrets_path):
+        try:
+            secrets = toml.load(secrets_path)
+            if "postgres" in secrets:
+                db_config = secrets["postgres"]
+                host = db_config.get("host", host)
+                port = db_config.get("port", port)
+                user = db_config.get("user", user)
+                password = db_config.get("password", password)
+                dbname = db_config.get("dbname", dbname)
+        except Exception:
+            pass
             
-        partitions = []
-        paginator = s3_client.get_paginator('list_objects_v2')
-        for page in paginator.paginate(Bucket=bucket, Prefix=archives_prefix, Delimiter='/'):
-            for cp in page.get('CommonPrefixes', []):
-                p = cp['Prefix']
-                if 'year=' in p:
-                    for mpage in paginator.paginate(Bucket=bucket, Prefix=p, Delimiter='/'):
-                        for mcp in mpage.get('CommonPrefixes', []):
-                            partitions.append(mcp['Prefix'])
+    return psycopg2.connect(host=host, port=port, user=user, password=password, dbname=dbname)
 
-        for part in partitions:
-            for page in paginator.paginate(Bucket=bucket, Prefix=part):
-                for obj in page.get('Contents', []):
-                    key = obj['Key']
-                    if key.endswith('.zip'):
-                        date_str = key.split('/')[-1].replace('.zip', '')
-                        if len(date_str) == 10 and date_str[4] == '-':
-                            dates.add(date_str)
-    except Exception:
-        pass
-    return sorted(dates)
+def scan_s3_dates_with_prefix(s3_client, bucket, prefix):
+    # Deprecated
+    return []
 
 def scan_s3_dates(s3_client, bucket, exotel_prefix, callerdesk_prefix):
-    ex_dates = scan_s3_dates_with_prefix(s3_client, bucket, exotel_prefix)
-    cd_dates = scan_s3_dates_with_prefix(s3_client, bucket, callerdesk_prefix)
-    valid_ex = [d for d in ex_dates if d <= "2026-07-01"]
-    valid_cd = [d for d in cd_dates if d > "2026-07-01"]
-    return sorted(list(set(valid_ex + valid_cd)))
+    # Fetch distinct dates from PostgreSQL instead of slow S3 scan
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        dates = set()
+        
+        cur.execute("SELECT DISTINCT date_str FROM raw_call_metadata;")
+        for row in cur.fetchall():
+            if row[0]:
+                dates.add(row[0].strftime("%Y-%m-%d"))
+                
+        cur.close()
+        conn.close()
+        return sorted(list(dates))
+    except Exception as e:
+        print(f"Failed to fetch dates from DB: {e}")
+        return []
 
 # ──────────────────────────────────────────────
 # Download & Extract
@@ -156,28 +190,75 @@ def ensure_date_local(s3_client, bucket, exotel_prefix, callerdesk_prefix, date_
         if os.path.exists(os.path.join(batch_folder, "metadata.json")) or os.path.exists(os.path.join(batch_folder, "metadata.csv")):
             return batch_folder
 
-    prefix = exotel_prefix if date_str <= "2026-07-01" else callerdesk_prefix
-    if prefix and not prefix.endswith('/'):
-        prefix += '/'
-    archives_prefix = f"{prefix}archives/" if not prefix.endswith('archives/') else prefix
-    if not prefix: archives_prefix = "archives/"
-        
-    try:
-        parts = date_str.split('-')
-        s3_key = f"{archives_prefix}year={parts[0]}/month={parts[1]}/{date_str}.zip"
-        
-        if not os.path.exists(zip_path):
-            s3_client.download_file(bucket, s3_key, zip_path)
+    # Try all prefixes to find the ZIP file
+    parts = date_str.split('-')
+    found_prefix = None
+    
+    for pfx in [callerdesk_prefix, exotel_prefix, "Exotel/"]:
+        if pfx and not pfx.endswith('/'):
+            pfx += '/'
+        archives_prefix = f"{pfx}archives/" if not pfx.endswith('archives/') else pfx
+        if not pfx: archives_prefix = "archives/"
             
-        os.makedirs(batch_folder, exist_ok=True)
-        with zipfile.ZipFile(zip_path, 'r') as zf:
-            zf.extractall(batch_folder)
-        return batch_folder
-    except Exception:
-        if os.path.exists(zip_path):
-            try: os.remove(zip_path)
-            except: pass
-        return None
+        s3_key_archives = f"{archives_prefix}year={parts[0]}/month={parts[1]}/{date_str}.zip"
+        s3_key_base = f"{pfx}year={parts[0]}/month={parts[1]}/{date_str}.zip"
+        
+        for s3_key in [s3_key_archives, s3_key_base]:
+            try:
+                # Check if file exists in S3 before trying to download
+                s3_client.head_object(Bucket=bucket, Key=s3_key)
+                
+                if not os.path.exists(zip_path):
+                    s3_client.download_file(bucket, s3_key, zip_path)
+                    
+                found_prefix = pfx
+                break
+            except Exception:
+                continue
+                
+        if found_prefix:
+            break
+            
+    os.makedirs(batch_folder, exist_ok=True)
+    
+    if os.path.exists(zip_path):
+        try:
+            with zipfile.ZipFile(zip_path, 'r') as zf:
+                zf.extractall(batch_folder)
+        except Exception:
+            pass
+            
+    # Try fetching metadata for the prefix we found (or try all if zip was missing)
+    meta_json_path = os.path.join(batch_folder, "metadata.json")
+    meta_csv_path = os.path.join(batch_folder, "metadata.csv")
+    
+    prefixes_to_try = [found_prefix] if found_prefix else [callerdesk_prefix, exotel_prefix, "Exotel/"]
+    
+    for pfx in prefixes_to_try:
+        if not pfx: continue
+        if not pfx.endswith('/'): pfx += '/'
+        
+        if not os.path.exists(meta_json_path) and not os.path.exists(meta_csv_path):
+            meta_key = f"{pfx}metadata/year={parts[0]}/month={parts[1]}/{date_str}_to_{date_str}_calls.json"
+            try:
+                s3_client.download_file(bucket, meta_key, meta_json_path)
+            except Exception:
+                pass
+                
+        if os.path.exists(meta_json_path) or os.path.exists(meta_csv_path):
+            return batch_folder
+            
+        # Last resort fallback: Check if we have the daily analytics JSON in S3
+        from call_analyzer import get_analytics_s3_key
+        analytics_key = get_analytics_s3_key(pfx, date_str, parts[0], parts[1])
+        analytics_local_path = os.path.join(batch_folder, "call_analytics.json")
+        try:
+            s3_client.download_file(bucket, analytics_key, analytics_local_path)
+            return batch_folder
+        except Exception:
+            pass
+            
+    return None
 
 # ──────────────────────────────────────────────
 # Aggregation
@@ -188,14 +269,16 @@ def load_analytics_for_date(batch_folder, date_str, s3_client=None, bucket=None,
 
     if s3_client and bucket:
         parts = date_str.split('-')
-        base_prefix = exotel_prefix if date_str <= "2026-07-01" else callerdesk_prefix
-        daily = download_daily_analytics_from_s3(s3_client, bucket, base_prefix, date_str, parts[0], parts[1])
-        if daily:
-            save_daily_analytics(batch_folder, daily)
-            return daily
+        for base_prefix in [callerdesk_prefix, exotel_prefix, "Exotel/"]:
+            if not base_prefix.endswith('/'): base_prefix += '/'
+            daily = download_daily_analytics_from_s3(s3_client, bucket, base_prefix, date_str, parts[0], parts[1])
+            if daily:
+                save_daily_analytics(batch_folder, daily)
+                return daily
 
     audio_files = get_audio_files(batch_folder)
-    metadata_list = load_metadata_exotel(batch_folder) if date_str <= "2026-07-01" else load_metadata_callerdesk(batch_folder)
+    # Generic metadata loader
+    metadata_list = load_metadata(batch_folder)
     meta_lookup = build_meta_lookup(metadata_list, audio_files)
     
     records = []
@@ -214,43 +297,34 @@ def load_analytics_for_date(batch_folder, date_str, s3_client=None, bucket=None,
     return []
 
 def load_all_analytics(cache_dir, date_filter=None, s3_client=None, bucket=None, exotel_prefix=None, callerdesk_prefix=None):
-    all_records = []
-    local_dates = scan_local_dates(cache_dir)
-    local_date_strs = {d["date"]: d for d in local_dates}
-    
-    s3_date_strs = []
-    if s3_client and bucket and exotel_prefix and callerdesk_prefix:
-        s3_date_strs = scan_s3_dates(s3_client, bucket, exotel_prefix, callerdesk_prefix)
-
-    all_date_strs = sorted(list(set(list(local_date_strs.keys()) + s3_date_strs)))
-
-    for date_str in all_date_strs:
-        if date_filter and date_str not in date_filter: continue
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
         
-        if date_str in local_date_strs:
-            date_info = local_date_strs[date_str]
-            if date_info["analysis_count"] == 0 and date_info["transcript_count"] == 0 and not date_info["has_daily_analytics"]:
-                continue
-            batch_folder = date_info["path"]
-        else:
-            batch_folder = ensure_date_local(s3_client, bucket, exotel_prefix, callerdesk_prefix, date_str, cache_dir)
-            if not batch_folder: continue
-
-        records = load_analytics_for_date(
-            batch_folder, date_str,
-            s3_client=s3_client, bucket=bucket, 
-            exotel_prefix=exotel_prefix, callerdesk_prefix=callerdesk_prefix
-        )
-        for r in records:
-            r["date_str"] = date_str
-            all_records.append(r)
-
-    if not all_records: return pd.DataFrame()
-    df = pd.DataFrame(all_records)
-    for col in ["resolution_given"]:
-        if col in df.columns: df[col] = df[col].fillna(False).astype(bool)
-    for col in ["customer_satisfied", "resolution_satisfactory"]:
-        if col in df.columns: df[col] = df[col].where(df[col].notna(), None)
-    if "duration" in df.columns:
-        df["duration"] = pd.to_numeric(df["duration"], errors="coerce").fillna(0).astype(int)
-    return df
+        all_records = []
+        
+        # Exotel Analytics
+        cur.execute("SELECT date_str, data FROM exotel_call_analytics;")
+        for row in cur.fetchall():
+            date_val = row[0]
+            date_str = date_val.strftime("%Y-%m-%d") if date_val else None
+            if date_filter and date_str not in date_filter: continue
+            data = row[1]
+            data['date_str'] = date_str
+            all_records.append(data)
+            
+        cur.close()
+        conn.close()
+        
+        if not all_records: return pd.DataFrame()
+        df = pd.DataFrame(all_records)
+        for col in ["resolution_given"]:
+            if col in df.columns: df[col] = df[col].fillna(False).astype(bool)
+        for col in ["customer_satisfied", "resolution_satisfactory"]:
+            if col in df.columns: df[col] = df[col].where(df[col].notna(), None)
+        if "duration" in df.columns:
+            df["duration"] = pd.to_numeric(df["duration"], errors="coerce").fillna(0).astype(int)
+        return df
+    except Exception as e:
+        print(f"Failed to fetch analytics from DB: {e}")
+        return pd.DataFrame()

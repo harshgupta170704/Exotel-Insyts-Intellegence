@@ -15,7 +15,7 @@ FROM mcr.microsoft.com/dotnet/aspnet:9.0 AS final
 WORKDIR /app
 
 # Install Python and Nginx
-RUN apt-get update && apt-get install -y python3 python3-pip python3-venv nginx && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y python3 python3-pip python3-venv nginx dos2unix && rm -rf /var/lib/apt/lists/*
 
 # Create virtual environment for Python
 RUN python3 -m venv /opt/venv
@@ -35,7 +35,7 @@ RUN pip install --no-cache-dir -r /app/callerdesk-ui/requirements.txt
 # Copy start script & Nginx config
 COPY nginx.conf /etc/nginx/sites-available/default
 COPY start.sh /app/start.sh
-RUN chmod +x /app/start.sh
+RUN dos2unix /app/start.sh && chmod +x /app/start.sh
 
 # Environment variables
 ENV RECORDING_CACHE_DIR=/app/downloads

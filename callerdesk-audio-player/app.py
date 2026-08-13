@@ -30,7 +30,7 @@ st.title("InsytCX Audio Player 🎵")
 # ──────────────────────────────────────────────
 # Constants
 # ──────────────────────────────────────────────
-LOCAL_CACHE_DIR = os.environ.get("RECORDING_CACHE_DIR", r"C:\Users\harsh\Downloads\Harsh-callerdesk")
+LOCAL_CACHE_DIR = os.environ.get("RECORDING_CACHE_DIR", os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cache")))
 os.makedirs(LOCAL_CACHE_DIR, exist_ok=True)
 
 # ──────────────────────────────────────────────
@@ -39,7 +39,7 @@ os.makedirs(LOCAL_CACHE_DIR, exist_ok=True)
 try:
     aws_secrets = st.secrets["aws"]
     bucket_name = aws_secrets["bucket_name"]
-    exotel_prefix = aws_secrets.get("exotel_s3_prefix", "Exotel/")
+    exotel_prefix = aws_secrets.get("exotel_s3_prefix", "exotel-processed/")
     callerdesk_prefix = aws_secrets.get("callerdesk_s3_prefix", "CallerDesk/")
     s3_prefix = callerdesk_prefix # fallback
 except KeyError as e:
@@ -84,8 +84,8 @@ def build_s3_metadata_key(date_str, year, month):
     base = get_base_prefix(s3_prefix)
     return f"{base}metadata/year={year}/month={month}/{date_str}_to_{date_str}_calls.json"
 
-@st.cache_data(ttl=300, show_spinner=False)
 def get_available_dates(year, month):
+    # Cache busted
     s3_dates = data_loader.scan_s3_dates(s3, bucket_name, exotel_prefix, callerdesk_prefix)
     local_dates_info = data_loader.scan_local_dates(LOCAL_CACHE_DIR)
     local_dates = [d['date'] for d in local_dates_info]
@@ -371,6 +371,14 @@ with col3:
 
 st.divider()
 
+def check_audio_exists(call_id, audio_list):
+    if not call_id: return False
+    call_id_str = str(call_id)
+    for a in audio_list:
+        if call_id_str in a:
+            return True
+    return False
+
 if not date_options or not selected_date:
     st.info(f"No recordings found for **{month_labels[month]} {year}**.")
     st.stop()
@@ -391,15 +399,53 @@ if not batch_folder:
 
 # 2. Load metadata from the extracted folder
 metadata_list = load_metadata_from_local(batch_folder)
+
+# If no metadata found, try to synthesize it from call_analytics.json (fallback for missing zips)
+if not metadata_list:
+    analytics_path = os.path.join(batch_folder, "call_analytics.json")
+    if os.path.exists(analytics_path):
+        try:
+            with open(analytics_path, "r", encoding="utf-8") as f:
+                analytics_data = json.load(f)
+            for rec in analytics_data:
+                metadata_list.append({
+                    "Id": rec.get("filename", "").replace(".mp3", "").replace(".wav", ""),
+                    "From": rec.get("from_phone", "Unknown"),
+                    "To": rec.get("to_phone", "Unknown"),
+                    "CreatedAt": rec.get("date", ""),
+                    "Duration": rec.get("duration", 0),
+                    "Status": "ANSWER",
+                    "RecordingUrl": "local"
+                })
+        except:
+            pass
+
 if not metadata_list:
     st.error("No metadata found for this date. (JSON may be missing from the zip)")
     st.stop()
 
-# Filter answered calls with recordings
-metadata_list = [c for c in metadata_list if c.get("RecordingUrl") and str(c.get("Status", "")).upper() == "ANSWER"]
-
 # Get audio files (MP3s) from the extracted folder
 audio_files = get_audio_files(batch_folder)
+
+def check_audio_exists(call_id, audio_list):
+    if not call_id: return False
+    call_id_str = str(call_id)
+    for a in audio_list:
+        if call_id_str in a:
+            return True
+    return False
+
+# Filter answered calls with recordings OR if the audio file physically exists
+metadata_list = [c for c in metadata_list if c.get("RecordingUrl") and (str(c.get("Status", "")).upper() == "ANSWER" or check_audio_exists(c.get("Id", ""), audio_files))]
+
+# Ensure all answered calls from metadata are in the audio_files list, even if not yet downloaded
+if metadata_list:
+    for c in metadata_list:
+        ext = ".wav" if c.get("RecordingUrl", "").endswith(".wav") else ".mp3"
+        expected = c["Id"] + ext
+        if expected not in audio_files:
+            audio_files.append(expected)
+
 if not audio_files:
     st.warning("No audio files found for this date.")
     st.stop()
@@ -448,7 +494,12 @@ st.progress((idx + 1) / len(audio_files), text=f"Track {idx + 1} / {len(audio_fi
 
 # Current track info
 current_audio = audio_files[idx]
-meta = meta_lookup.get(current_audio.replace(".mp3", "").replace(".wav", ""), None)
+meta = None
+for call_id, c in meta_lookup.items():
+    if str(call_id) in current_audio:
+        meta = c
+        break
+
 if meta:
     duration = meta.get('Duration', 0)
     st.markdown(f"📞 **{meta.get('From', 'Unknown')}** → **{meta.get('To', 'Unknown')}**  |  {meta.get('CreatedAt', '')}  |  Duration: {duration}s  |  Status: {meta.get('Status', '')}")
@@ -457,11 +508,25 @@ else:
 
 # Audio player
 file_path = os.path.join(batch_folder, current_audio)
-with open(file_path, "rb") as f:
-    audio_bytes = f.read()
 
-audio_format = "audio/wav" if current_audio.endswith(".wav") else "audio/mp3"
-st.audio(audio_bytes, format=audio_format, autoplay=st.session_state.auto_play)
+if not os.path.exists(file_path) and meta and meta.get("RecordingUrl", "").startswith("http"):
+    with st.spinner("Downloading audio from CallerDesk..."):
+        try:
+            r = requests.get(meta["RecordingUrl"], timeout=10)
+            if r.status_code == 200:
+                with open(file_path, "wb") as f:
+                    f.write(r.content)
+        except Exception as e:
+            st.error(f"Failed to download audio: {e}")
+
+try:
+    with open(file_path, "rb") as f:
+        audio_bytes = f.read()
+    audio_format = "audio/wav" if current_audio.endswith(".wav") else "audio/mp3"
+    st.audio(audio_bytes, format=audio_format, autoplay=st.session_state.auto_play)
+except FileNotFoundError:
+    st.warning(f"Audio recording missing for {current_audio}. Transcripts and AI Insights are still available below.")
+    audio_bytes = b""
 
 # ── Controls ───────────────────────────────────
 c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 1, 1])
@@ -532,8 +597,20 @@ if not transcript:
             dbname=pg_config.get("dbname", os.environ.get("POSTGRES_DB", "exotel_db"))
         )
         cur = conn.cursor()
-        cur.execute("SELECT data->>'transcript', data FROM exotel_call_analytics WHERE filename = %s", (current_audio,))
+        
+        # Determine the database filename which is just CallSid.mp3 or CallSid.wav
+        db_filename = current_audio
+        if meta and meta.get("Id"):
+            ext = ".wav" if current_audio.endswith(".wav") else ".mp3"
+            db_filename = str(meta.get("Id")) + ext
+            
+        cur.execute("SELECT data->>'transcript', data FROM exotel_call_analytics WHERE filename = %s", (db_filename,))
         row = cur.fetchone()
+        if not row and db_filename != current_audio:
+            # Fallback to current_audio just in case
+            cur.execute("SELECT data->>'transcript', data FROM exotel_call_analytics WHERE filename = %s", (current_audio,))
+            row = cur.fetchone()
+            
         if row and row[0]:
             transcript = row[0]
             with open(transcript_path, "w", encoding="utf-8") as f:
@@ -549,13 +626,16 @@ if not transcript:
         pass
 
     if not transcript:
-        with st.spinner("Transcribing with ElevenLabs..."):
-            transcript = transcribe_audio(file_path)
-            if not transcript.startswith("Error") and not transcript.startswith("Request failed") and not transcript.startswith("ElevenLabs API key missing."):
-                with open(transcript_path, "w", encoding="utf-8") as f:
-                    f.write(transcript)
+        if not os.path.exists(file_path):
+            transcript = "Audio file not available for transcription."
+        else:
+            with st.spinner("Transcribing with ElevenLabs..."):
+                transcript = transcribe_audio(file_path)
+                if not transcript.startswith("Error") and not transcript.startswith("Request failed") and not transcript.startswith("ElevenLabs API key missing.") and transcript != "API credits over":
+                    with open(transcript_path, "w", encoding="utf-8") as f:
+                        f.write(transcript)
 
-if transcript and not transcript.startswith("Error") and not transcript.startswith("Request failed"):
+if transcript and not transcript.startswith("Error") and not transcript.startswith("Request failed") and transcript != "API credits over" and transcript != "Audio file not available for transcription.":
     if os.path.exists(summary_path):
         with open(summary_path, "r", encoding="utf-8") as f:
             summary = f.read()
@@ -625,8 +705,15 @@ if call_analysis:
 st.markdown("")
 
 if transcript:
-    with st.expander("📝 Transcript", expanded=False):
-        st.write(transcript)
+    if transcript == "API credits over":
+        st.error("🚨 **ElevenLabs API quota exceeded.** Please add credits or update the API key to transcribe new calls.")
+    elif transcript == "Audio file not available for transcription.":
+        st.warning("⚠️ **Audio missing.** Cannot generate transcript.")
+    elif transcript.startswith("Error") or transcript.startswith("Request failed") or transcript.startswith("ElevenLabs API key missing"):
+        st.error(f"❌ **Transcription failed:** {transcript}")
+    else:
+        with st.expander("📝 Transcript", expanded=False):
+            st.write(transcript)
 if summary:
     with st.expander("🧠 Summary", expanded=True):
         st.write(summary)
