@@ -86,9 +86,9 @@ def upload_metadata_to_s3(calls, date_str, year, month):
 
 def fetch_exotel_day(date_str, year, month):
     print(f"\n[Exotel] Fetching calls for {date_str}...")
-    exotel_key = "65ed3b67b584f8ccb9055eb12f6a4eab9e7972515dbe0f77"
-    exotel_token = "4a0aa7b07293496787a82b44b30a03c97e7ae14d928fbd78"
-    exotel_sid = "bombayshavingcompany"
+    exotel_key = sec.get("exotel", {}).get("api_key", "")
+    exotel_token = sec.get("exotel", {}).get("api_token", "")
+    exotel_sid = sec.get("exotel", {}).get("account_sid", "")
     session = requests.Session()
     session.auth = (exotel_key, exotel_token)
     

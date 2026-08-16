@@ -657,9 +657,9 @@ if "scan_results" in st.session_state:
             total = len(missing_exotel_meta)
             
             import toml
-            exotel_key = "65ed3b67b584f8ccb9055eb12f6a4eab9e7972515dbe0f77"
-            exotel_token = "4a0aa7b07293496787a82b44b30a03c97e7ae14d928fbd78"
-            exotel_sid = "bombayshavingcompany"
+            exotel_key = st.secrets.get("exotel", {}).get("api_key", "")
+            exotel_token = st.secrets.get("exotel", {}).get("api_token", "")
+            exotel_sid = st.secrets.get("exotel", {}).get("account_sid", "")
             
             import urllib.parse, time, io, zipfile
             from collections import defaultdict

@@ -330,9 +330,10 @@ if auto_date:
         default_year, default_month = "2026", "01"
         auto_date = None
 else:
-    default_year, default_month = "2026", "01"
+    current_year = int(datetime.now().strftime("%Y"))
+    default_year, default_month = str(current_year), datetime.now().strftime("%m")
 
-year_options = ["2024", "2025", "2026", "2027"]
+year_options = [str(y) for y in range(2024, current_year + 2)]
 month_labels = {f"{i:02d}": name for i, name in enumerate(
     ["", "January", "February", "March", "April", "May", "June",
      "July", "August", "September", "October", "November", "December"]
@@ -340,7 +341,7 @@ month_labels = {f"{i:02d}": name for i, name in enumerate(
 
 with col1:
     year = st.selectbox("Select Year", year_options,
-                        index=year_options.index(default_year) if default_year in year_options else 2)
+                        index=year_options.index(default_year) if default_year in year_options else 0)
 with col2:
     month_keys = list(month_labels.keys())
     month = st.selectbox("Select Month", month_keys,
@@ -590,11 +591,11 @@ if not transcript:
     try:
         pg_config = st.secrets.get("postgres", {})
         conn = psycopg2.connect(
-            host=pg_config.get("host", os.environ.get("POSTGRES_HOST", "postgres")),
-            port=int(pg_config.get("port", os.environ.get("POSTGRES_PORT", 5432))),
-            user=pg_config.get("user", os.environ.get("POSTGRES_USER", "exotel_user")),
-            password=pg_config.get("password", os.environ.get("POSTGRES_PASSWORD", "exotel_password")),
-            dbname=pg_config.get("dbname", os.environ.get("POSTGRES_DB", "exotel_db"))
+            host = pg_config.get("host", os.environ.get("POSTGRES_HOST")),
+            port = int(pg_config.get("port", os.environ.get("POSTGRES_PORT", 5432))),
+            user = pg_config.get("user", os.environ.get("POSTGRES_USER")),
+            password = pg_config.get("password", os.environ.get("POSTGRES_PASSWORD")),
+            dbname = pg_config.get("dbname", os.environ.get("POSTGRES_DB"))
         )
         cur = conn.cursor()
         

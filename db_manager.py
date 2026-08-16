@@ -10,11 +10,11 @@ except ImportError:
 
 def get_db_connection():
     # Attempt to load from env vars or hardcoded defaults
-    host = os.environ.get("POSTGRES_HOST", "postgres")
-    port = int(os.environ.get("POSTGRES_PORT", 5432))
-    user = os.environ.get("POSTGRES_USER", "exotel_user")
-    password = os.environ.get("POSTGRES_PASSWORD", "exotel_password")
-    dbname = os.environ.get("POSTGRES_DB", "exotel_db")
+    host = os.environ.get("POSTGRES_HOST")
+    port = os.environ.get("POSTGRES_PORT", "5432")
+    user = os.environ.get("POSTGRES_USER")
+    password = os.environ.get("POSTGRES_PASSWORD")
+    dbname = os.environ.get("POSTGRES_DB")
 
     secrets_path = os.path.join(os.path.dirname(__file__), "callerdesk-audio-player", ".streamlit", "secrets.toml")
     if not os.path.exists(secrets_path):

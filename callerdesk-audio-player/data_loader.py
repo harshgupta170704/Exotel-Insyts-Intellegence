@@ -144,12 +144,12 @@ def get_db_connection():
         try:
             secrets = toml.load(secrets_path)
             if "postgres" in secrets:
-                db_config = secrets["postgres"]
-                host = db_config.get("host", host)
-                port = db_config.get("port", port)
-                user = db_config.get("user", user)
-                password = db_config.get("password", password)
-                dbname = db_config.get("dbname", dbname)
+                pg_config = secrets["postgres"]
+                host = pg_config.get("host", os.environ.get("POSTGRES_HOST", host))
+                port = int(pg_config.get("port", os.environ.get("POSTGRES_PORT", port)))
+                user = pg_config.get("user", os.environ.get("POSTGRES_USER", user))
+                password = pg_config.get("password", os.environ.get("POSTGRES_PASSWORD", password))
+                dbname = pg_config.get("dbname", os.environ.get("POSTGRES_DB", dbname))
         except Exception:
             pass
             

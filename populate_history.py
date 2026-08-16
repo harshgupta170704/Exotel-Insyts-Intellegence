@@ -1,8 +1,9 @@
 import os
 import subprocess
+import time
+import sys
 from datetime import datetime, timedelta
 import argparse
-import time
 
 def main():
     parser = argparse.ArgumentParser(description="Automated historical data population")
@@ -31,7 +32,7 @@ def main():
         print(f"🚀 PROCESSING DATE: {date_str}")
         print("="*60)
         
-        cmd = ["python", "download_and_analyze.py", "--start-date", date_str, "--end-date", date_str]
+        cmd = [sys.executable, "download_and_analyze.py", "--start-date", date_str, "--end-date", date_str]
         if args.force:
             cmd.append("--force")
         
