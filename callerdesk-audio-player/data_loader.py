@@ -175,8 +175,26 @@ def scan_s3_dates(s3_client, bucket, exotel_prefix, callerdesk_prefix):
         conn.close()
         return sorted(list(dates))
     except Exception as e:
-        print(f"Failed to fetch dates from DB: {e}")
-        return []
+        print(f"Failed to fetch dates from DB: {e}. Falling back to S3 scan.")
+        import re
+        dates = set()
+        prefixes_to_try = [p for p in [callerdesk_prefix, exotel_prefix, "Exotel/"] if p]
+        
+        try:
+            paginator = s3_client.get_paginator('list_objects_v2')
+            for prefix in prefixes_to_try:
+                if not prefix.endswith('/'):
+                    prefix += '/'
+                # Only scan the archives/ or analytics/ folder to be faster, but let's scan all to be safe
+                for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+                    for obj in page.get('Contents', []):
+                        match = re.search(r'(\d{4}-\d{2}-\d{2})', obj['Key'])
+                        if match:
+                            dates.add(match.group(1))
+        except Exception as s3_err:
+            print(f"S3 fallback scan also failed: {s3_err}")
+            
+        return sorted(list(dates))
 
 # ──────────────────────────────────────────────
 # Download & Extract

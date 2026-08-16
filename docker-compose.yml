@@ -8,4 +8,5 @@ services:
     volumes:
       - ./cache:/app/downloads
       - ./downloaded_data:/app/downloaded_data
+      - ~/.aws:/root/.aws:ro
     restart: unless-stopped
