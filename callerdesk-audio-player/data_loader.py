@@ -344,5 +344,23 @@ def load_all_analytics(cache_dir, date_filter=None, s3_client=None, bucket=None,
             df["duration"] = pd.to_numeric(df["duration"], errors="coerce").fillna(0).astype(int)
         return df
     except Exception as e:
-        print(f"Failed to fetch analytics from DB: {e}")
-        return pd.DataFrame()
+        print(f"Failed to fetch analytics from DB: {e}. Falling back to S3.")
+        all_records = []
+        if date_filter:
+            for date_str in date_filter:
+                daily_records = load_analytics_for_date(cache_dir, date_str, s3_client, bucket, exotel_prefix, callerdesk_prefix)
+                if daily_records:
+                    for rec in daily_records:
+                        rec['date_str'] = date_str
+                        all_records.append(rec)
+        
+        if not all_records: return pd.DataFrame()
+        
+        df = pd.DataFrame(all_records)
+        for col in ["resolution_given"]:
+            if col in df.columns: df[col] = df[col].fillna(False).astype(bool)
+        for col in ["customer_satisfied", "resolution_satisfactory"]:
+            if col in df.columns: df[col] = df[col].where(df[col].notna(), None)
+        if "duration" in df.columns:
+            df["duration"] = pd.to_numeric(df["duration"], errors="coerce").fillna(0).astype(int)
+        return df
